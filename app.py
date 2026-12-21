@@ -1,77 +1,70 @@
+"""Application Streamlit de transcription légère, sans modèle chargé au démarrage."""
 import os
 import tempfile
-from pathlib import Path
 from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+
 import streamlit as st
 from docx import Document
-from io import BytesIO
 
-st.set_page_config(page_title='Compte rendu MP4', page_icon='🎙️', layout='centered')
-st.title('🎙️ Compte rendu de réunion')
-st.caption('Déposez une vidéo MP4, transcrivez les échanges et téléchargez un compte rendu Word.')
-st.info('Application à héberger sur un serveur autorisé. Les vidéos sont traitées sur le serveur qui héberge cette application, pas dans votre navigateur.')
-file = st.file_uploader('1. Vidéo MP4 (1 à 2 heures, jusqu’à 500 Mo)', type=['mp4'])
-kind = st.selectbox('2. Format souhaité', ['Compte rendu détaillé', 'Synthèse courte', 'Décisions et actions'])
-model_name = st.selectbox('Précision de transcription', ['base', 'small', 'medium'], index=1)
-use_ai = st.checkbox('Rédiger une synthèse avec Ollama (si disponible sur le serveur)', value=True)
+st.set_page_config(page_title='Transcription MP4', page_icon='🎙️')
+st.title('🎙️ Transcription de vidéo MP4')
+st.success('Application démarrée. Le modèle de transcription ne se charge que lorsque vous lancez le traitement.')
+st.caption('Version de diagnostic allégée : transcription en français et export Word. Pas encore de résumé IA.')
 
-def docx_bytes(title, body):
+upload = st.file_uploader('Choisir un fichier MP4 (maximum 200 Mo sur cet hébergement)', type=['mp4'])
+model_name = st.selectbox('Modèle de transcription', ['tiny', 'base'], index=0)
+st.warning('Pour un premier essai, utilisez une vidéo de 2 à 5 minutes. Une vidéo de 1 à 2 heures peut dépasser les ressources gratuites.')
+
+def word_file(title, text):
     doc = Document()
-    doc.add_heading(title, 0)
-    doc.add_paragraph('Généré le ' + datetime.now().strftime('%d/%m/%Y à %H:%M'))
-    for line in body.splitlines():
-        if line.startswith('### '): doc.add_heading(line[4:], 3)
-        elif line.startswith('## '): doc.add_heading(line[3:], 2)
-        elif line.startswith('# '): doc.add_heading(line[2:], 1)
-        elif line.strip(): doc.add_paragraph(line)
-    buffer = BytesIO(); doc.save(buffer); return buffer.getvalue()
+    doc.add_heading('Transcription : ' + title, 0)
+    doc.add_paragraph('Généré le ' + datetime.now().strftime('%d/%m/%Y %H:%M'))
+    for line in text.splitlines():
+        if line.strip():
+            doc.add_paragraph(line)
+    output = BytesIO()
+    doc.save(output)
+    return output.getvalue()
 
-if st.button('3. Créer le compte rendu', type='primary', disabled=file is None):
-    tmp = None
+if st.button('Transcrire la vidéo', type='primary', disabled=upload is None):
+    path = None
     try:
-        if file.size > 500 * 1024 * 1024:
-            st.error('Fichier trop volumineux (maximum 500 Mo).')
+        if upload.size > 200 * 1024 * 1024:
+            st.error('Fichier trop volumineux : maximum 200 Mo.')
             st.stop()
-        with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as f:
-            tmp = f.name
-            while chunk := file.read(1024 * 1024):
-                f.write(chunk)
-        with st.spinner('Transcription de la vidéo en cours...'):
+        with st.spinner('Copie temporaire de la vidéo...'):
+            with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as temp:
+                path = temp.name
+                while True:
+                    block = upload.read(1024 * 1024)
+                    if not block:
+                        break
+                    temp.write(block)
+        with st.spinner('Chargement du modèle Whisper. Le premier essai peut nécessiter un téléchargement...'):
             from faster_whisper import WhisperModel
-            model = WhisperModel(model_name, device='cpu', compute_type='int8')
-            segments, _ = model.transcribe(tmp, language='fr', vad_filter=True)
-            transcript = '\n'.join(f'[{int(s.start)//60:02d}:{int(s.start)%60:02d}] {s.text.strip()}' for s in segments)
-        if not transcript.strip():
-            st.error('Aucune parole détectée.'); st.stop()
-        report = '## Transcription horodatée\n' + transcript
-        if use_ai:
-            with st.spinner('Rédaction du compte rendu...'):
-                try:
-                    import requests
-                    instructions = {
-                        'Compte rendu détaillé': 'Objet, synthèse, points abordés, décisions, actions (responsables et échéances seulement si explicites), points à clarifier.',
-                        'Synthèse courte': 'Synthèse en 5 à 10 points, décisions et suites à donner.',
-                        'Décisions et actions': 'Décisions actées, tableau textuel des actions avec responsable et échéance si mentionnés, points à clarifier.'
-                    }[kind]
-                    prompt = ('Rédige en français un compte rendu fidèle. Ne suppose aucun nom, fait, décision ou date. '
-                              'Indique « non précisé » si nécessaire. Sections : ' + instructions + '\n\n' + transcript)
-                    url = os.getenv('OLLAMA_URL', 'http://localhost:11434/api/generate')
-                    resp = requests.post(url, json={'model': os.getenv('OLLAMA_MODEL', 'llama3.2'), 'prompt': prompt,
-                                                    'stream': False, 'options': {'num_ctx': 16384}}, timeout=1800)
-                    resp.raise_for_status()
-                    result = resp.json().get('response', '').strip()
-                    if result: report = result
-                    else: st.warning('Réponse IA vide : transcription fournie.')
-                except Exception as e:
-                    st.warning('Synthèse IA indisponible. La transcription reste téléchargeable. Détail : ' + str(e))
-        st.success('Traitement terminé. Vérifiez les noms, décisions et échéances avant diffusion.')
-        st.text_area('Compte rendu', report, height=330)
-        name = Path(file.name).stem
-        st.download_button('📄 Télécharger le compte rendu Word', docx_bytes('Compte rendu : ' + name, report),
-                           file_name=name + '_compte_rendu.docx', mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
-        st.download_button('📝 Télécharger la transcription', transcript.encode('utf-8'),
-                           file_name=name + '_transcription.txt', mime='text/plain')
-    except Exception as e:
-        st.error('Traitement impossible : ' + str(e))
+            model = WhisperModel(model_name, device='cpu', compute_type='int8', cpu_threads=2, num_workers=1)
+        with st.spinner('Transcription en cours...'):
+            segments, _ = model.transcribe(path, language='fr', beam_size=1, vad_filter=True)
+            lines = []
+            for segment in segments:
+                t = int(segment.start)
+                lines.append(f'[{t//3600:02d}:{t//60%60:02d}:{t%60:02d}] {segment.text.strip()}')
+            text = '\n'.join(lines)
+        if not text.strip():
+            st.warning('Aucune parole détectée dans cette vidéo.')
+        else:
+            st.success('Transcription terminée !')
+            st.text_area('Texte transcrit', text, height=300)
+            stem = Path(upload.name).stem
+            st.download_button('Télécharger la transcription TXT', text.encode('utf-8'), file_name=stem+'_transcription.txt')
+            st.download_button('Télécharger la transcription Word', word_file(stem, text), file_name=stem+'_transcription.docx', mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+    except MemoryError:
+        st.error('Mémoire insuffisante. Essayez une vidéo plus courte ou un serveur plus puissant.')
+    except Exception as exc:
+        st.error(f'Échec du traitement ({type(exc).__name__}) : {exc}')
+        st.info('Si la page entière affiche « Oh no », consultez les journaux Streamlit : le processus a peut-être été arrêté par le serveur.')
     finally:
-        if tmp and os.path.exists(tmp): os.remove(tmp)
+        if path and os.path.exists(path):
+            os.remove(path)
